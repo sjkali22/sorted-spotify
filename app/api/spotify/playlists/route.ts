@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { spotifyFetch, isSpotifyApiError } from "@/lib/spotify";
+import { spotifyErrorResponse, spotifyFetch } from "@/lib/spotify";
 
 type SpotifyError = { status?: number; message?: string };
 type SpotifyPlaylistsPage = {
@@ -33,21 +33,6 @@ export async function GET(req: Request) {
       next: data.next ?? null,
     });
   } catch (e: unknown) {
-    // Normal path: our spotifyFetch throws SpotifyApiError
-    if (isSpotifyApiError(e)) {
-      if (e.status === 429) {
-        const retryAfter = typeof e.retryAfter === "number" ? e.retryAfter : 30;
-        return NextResponse.json(
-          { error: e.message, retryAfter },
-          { status: 429, headers: { "retry-after": String(retryAfter) } }
-        );
-      }
-      return NextResponse.json({ error: e.message }, { status: e.status });
-    }
-
-    // Fallback: never hide the actual error again
-    const msg =
-      e instanceof Error ? e.message : typeof e === "string" ? e : "Unknown error";
-    return NextResponse.json({ error: `Spotify playlists request failed: ${msg}` }, { status: 502 });
+    return spotifyErrorResponse(e, "Spotify playlists request failed");
   }
 }

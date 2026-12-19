@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { isSpotifyApiError, spotifyFetch } from "@/lib/spotify";
+import { spotifyErrorResponse, spotifyFetch } from "@/lib/spotify";
 
 type TimeRange = "short_term" | "medium_term" | "long_term";
 
@@ -27,11 +27,6 @@ export async function GET(req: Request) {
 
     return NextResponse.json(data);
   } catch (error: unknown) {
-    if (isSpotifyApiError(error)) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-
-    const message = error instanceof Error && error.message ? error.message : "Internal error";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return spotifyErrorResponse(error, "Spotify top items request failed");
   }
 }

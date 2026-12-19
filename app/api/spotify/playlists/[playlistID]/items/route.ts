@@ -1,11 +1,5 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/app/api/auth/[...nextauth]/route";
-
-type SessionWithSpotify = {
-  accessToken?: string;
-  error?: string;
-};
+import { normalizePlaylistId, spotifyErrorResponse, spotifyFetch } from "@/lib/spotify";
 
 type RawSpotifyArtist = {
   name?: string | null;
@@ -46,24 +40,6 @@ type RawPlaylistItemsResponse = {
   offset?: number;
   next?: string | null;
 };
-
-function normalizePlaylistId(input: string | undefined) {
-  if (!input) return null;
-
-  const urlMatch = input.match(/open\.spotify\.com\/playlist\/([0-9A-Za-z]+)/);
-  if (urlMatch?.[1]) return urlMatch[1];
-
-  const uriMatch = input.match(/^spotify:playlist:([0-9A-Za-z]+)$/);
-  if (uriMatch?.[1]) return uriMatch[1];
-
-  if (/^[0-9A-Za-z]+$/.test(input)) return input;
-
-  return null;
-}
-
-function getAccessToken(session: unknown): string | null {
-  return (session as SessionWithSpotify | null | undefined)?.accessToken ?? null;
-}
 
 function normalizeTrack(track: RawSpotifyItem | null | undefined) {
   if (!track) return null;
@@ -106,6 +82,7 @@ function normalizeTrack(track: RawSpotifyItem | null | undefined) {
 }
 
 function normalizePlaylistItem(item: RawPlaylistItem) {
+  // Spotify renamed a playlist item's `track` to `item` in February 2026; accept either.
   const source = item.item ?? item.track ?? null;
 
   return {
@@ -115,28 +92,13 @@ function normalizePlaylistItem(item: RawPlaylistItem) {
   };
 }
 
+const ITEM_FIELDS = "type,uri,name,duration_ms,track_number,release_date,artists(name),album(name,release_date),show(name)";
+const FIELDS = `items(added_at,is_local,item(${ITEM_FIELDS}),track(${ITEM_FIELDS})),total,limit,offset,next`;
+
 export async function GET(
   req: Request,
   ctx: { params: Promise<{ playlistID: string }> }
 ) {
-  const session = await getServerSession(authOptions);
-
-  if (!session) {
-    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-  }
-
-  if ((session as SessionWithSpotify).error) {
-    return NextResponse.json(
-      { error: "Auth token refresh failed. Please sign out and sign in again." },
-      { status: 401 }
-    );
-  }
-
-  const accessToken = getAccessToken(session);
-  if (!accessToken) {
-    return NextResponse.json({ error: "Missing access token" }, { status: 401 });
-  }
-
   const { playlistID: rawPlaylistId } = await ctx.params;
   const playlistID = normalizePlaylistId(rawPlaylistId);
 
@@ -154,61 +116,27 @@ export async function GET(
   const limit = Number.isFinite(limitValue) ? Math.min(Math.max(limitValue, 1), 50) : 50;
   const offset = Number.isFinite(offsetValue) ? Math.max(offsetValue, 0) : 0;
 
-  const fields = [
-    "items(",
-    "added_at,",
-    "is_local,",
-    "item(type,uri,name,duration_ms,track_number,release_date,artists(name),album(name,release_date),show(name)),",
-    "track(type,uri,name,duration_ms,track_number,release_date,artists(name),album(name,release_date),show(name))",
-    "),",
-    "total,limit,offset,next",
-  ].join("");
-
-  const spotifyUrl =
-    `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistID)}/items` +
-    `?limit=${limit}` +
-    `&offset=${offset}` +
-    `&market=from_token` +
-    `&additional_types=track,episode` +
-    `&fields=${encodeURIComponent(fields)}`;
-
-  const res = await fetch(spotifyUrl, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: "application/json",
-    },
-    cache: "no-store",
+  const query = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+    market: "from_token",
+    additional_types: "track,episode",
+    fields: FIELDS,
   });
 
-  const data = (await res.json().catch(() => null)) as RawPlaylistItemsResponse | { error?: { message?: string } } | null;
-
-  if (!res.ok) {
-    return NextResponse.json(
-      {
-        error:
-          (data as { error?: { message?: string } } | null)?.error?.message ??
-          "Spotify request failed",
-        spotify: data,
-        playlistID,
-        limit,
-        offset,
-      },
-      { status: res.status }
+  try {
+    const data = await spotifyFetch<RawPlaylistItemsResponse>(
+      `/v1/playlists/${encodeURIComponent(playlistID)}/items?${query}`
     );
+
+    return NextResponse.json({
+      items: (data.items ?? []).map(normalizePlaylistItem),
+      total: Number(data.total ?? 0),
+      limit: Number(data.limit ?? limit),
+      offset: Number(data.offset ?? offset),
+      next: typeof data.next === "string" ? data.next : null,
+    });
+  } catch (error: unknown) {
+    return spotifyErrorResponse(error, "Spotify playlist items request failed");
   }
-
-  const items = Array.isArray((data as RawPlaylistItemsResponse | null)?.items)
-    ? (data as RawPlaylistItemsResponse).items!.map(normalizePlaylistItem)
-    : [];
-
-  return NextResponse.json({
-    items,
-    total: Number((data as RawPlaylistItemsResponse | null)?.total ?? 0),
-    limit: Number((data as RawPlaylistItemsResponse | null)?.limit ?? limit),
-    offset: Number((data as RawPlaylistItemsResponse | null)?.offset ?? offset),
-    next:
-      typeof (data as RawPlaylistItemsResponse | null)?.next === "string"
-        ? (data as RawPlaylistItemsResponse).next
-        : null,
-  });
 }

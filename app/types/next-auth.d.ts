@@ -11,8 +11,8 @@ declare module "next-auth" {
       // Spotify user id
       id?: string;
     };
-    accessToken?: string;
-    scope?: string;
+    // The Spotify tokens are deliberately not here: the browser can read the session.
+    // Server code gets them from getSpotifyToken() in lib/auth.ts.
     error?: SpotifyAuthError;
   }
 }

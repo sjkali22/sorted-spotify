@@ -1,7 +1,8 @@
 import { withAuth } from "next-auth/middleware";
 
+// Next 16 calls this file "proxy" (formerly "middleware"). It sends signed-out visitors to
+// /login from the app pages.
 export default withAuth(
-  function middleware() {},
   {
     pages: { signIn: "/login" },
     callbacks: {

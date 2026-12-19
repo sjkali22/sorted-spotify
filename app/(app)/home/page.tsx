@@ -32,7 +32,16 @@ type RecentlyPlayed = {
 
 type ApiErrorResponse = {
   error?: string;
+  // Seconds to wait, sent with a 429
+  retryAfter?: number;
 };
+
+// How often to check Now Playing. Every Spotify call counts against a quota shared by the whole
+// developer account (since July 2026). The old fixed 5-second poll made about 720 calls an hour
+// per open tab, even in the background.
+const PLAYING_POLL_MS = 10_000; // while a track plays; sooner if the track ends first
+const IDLE_POLL_MS = 30_000; // while paused, idle or after an error
+const MIN_POLL_MS = 2_000;
 
 function pickLargeImage(images?: SpotifyImage[]) {
   if (!images || images.length === 0) return null;
@@ -101,12 +110,30 @@ export default function HomePage() {
 
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let timer: number | undefined;
+
+    // Each check schedules the next one. Nothing is scheduled while the tab is hidden; showing
+    // the tab again checks straight away.
+    function scheduleNext(delayMs: number) {
+      window.clearTimeout(timer);
+      if (cancelled || document.visibilityState === "hidden") return;
+      timer = window.setTimeout(loadNow, delayMs);
+    }
 
     async function loadNow() {
+      if (inFlight) return;
+      inFlight = true;
+      let nextDelay = IDLE_POLL_MS;
+
       try {
         const res = await fetch("/api/spotify/now-playing", { cache: "no-store" });
         const data = (await res.json()) as CurrentlyPlaying | ApiErrorResponse;
-        if (!res.ok) throw new Error(getApiErrorMessage(data, `Now playing failed (${res.status})`));
+        if (!res.ok) {
+          const retryAfter = Number((data as ApiErrorResponse).retryAfter ?? 0);
+          if (res.status === 429 && retryAfter > 0) nextDelay = retryAfter * 1000;
+          throw new Error(getApiErrorMessage(data, `Now playing failed (${res.status})`));
+        }
         if (cancelled) return;
 
         const nowData = data as CurrentlyPlaying;
@@ -115,21 +142,37 @@ export default function HomePage() {
         const p = typeof nowData.progress_ms === "number" ? nowData.progress_ms : 0;
         setLiveProgress(p);
 
+        const d = typeof nowData.item?.duration_ms === "number" ? nowData.item.duration_ms : 0;
         playingRef.current = !!nowData.is_playing;
-        durationRef.current = typeof nowData.item?.duration_ms === "number" ? nowData.item.duration_ms : 0;
+        durationRef.current = d;
+
+        if (nowData.is_playing) {
+          // Check again just after the current track should end, if that comes first.
+          const untilTrackEnds = d > 0 ? d - p + 1000 : PLAYING_POLL_MS;
+          nextDelay = Math.max(MIN_POLL_MS, Math.min(PLAYING_POLL_MS, untilTrackEnds));
+        }
 
         setError(null);
       } catch (error: unknown) {
         if (!cancelled) setError(getErrorMessage(error, "Failed to load now playing"));
+      } finally {
+        inFlight = false;
+        scheduleNext(nextDelay);
       }
     }
 
+    function onVisibilityChange() {
+      window.clearTimeout(timer);
+      if (document.visibilityState === "visible") loadNow();
+    }
+
     loadNow();
-    const t = setInterval(loadNow, 5000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       cancelled = true;
-      clearInterval(t);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);
 

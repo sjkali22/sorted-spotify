@@ -152,3 +152,75 @@ Carried forward to phase 4 (optimisation):
 - Stop sending the Spotify access token to the browser. `/api/auth/session` includes it, but no client code reads it, and server routes could read the token directly instead.
 - The `items` and `apply-order` routes duplicate the session and token checks from `lib/spotify.ts` and show older error text. Make them use the shared helper.
 - Tidy-ups: the stale `Playlist.tracks` type, and the byte-order marks (BOMs) at the start of `playlists/page.tsx` and `(public)/page.tsx`.
+
+---
+
+## Phase 4: optimisation (19 Dec 2026)
+
+### Dependencies
+
+| Package | Before | After |
+|---|---|---|
+| `next` | 16.1.6 | 16.5.3 (still pinned exactly) |
+| `eslint-config-next` | 16.1.6 | 16.5.3 (still pinned exactly) |
+| `next-auth` | ^4.24.13 | ^4.24.15 |
+| Indirect dependencies | | Updated by `npm audit fix` |
+
+- `npm audit`: 20 vulnerabilities (3 critical) before, **0** after.
+- No major upgrades. React (19.2.3), TypeScript 5, ESLint 9 and Tailwind 4.1 stay as they are; Next 16.5.3 accepts React 19.
+- The newer `eslint-config-next` adds the `react-hooks/set-state-in-effect` rule, which flagged 3 places in `playlists/page.tsx`:
+  - The drawer opened from an effect on `selectedId`. That was also a real bug: clicking the same playlist again after closing the drawer did nothing. It now opens from the click handler (`openPlaylist`).
+  - The two "fetch on mount" and "load more on page change" effects are intended. They are marked as allowed exceptions, with a comment giving the reason, rather than restructuring a 1,256-line page.
+- Next 16.5's `next dev` now writes an `AGENTS.md` (notes for AI coding assistants) to the project root. It can be turned off with `agentRules: false` and `experimental.agentUpgrade: false` in `next.config.ts`. It's untracked for now: the owner decides whether to keep it.
+
+### Changes
+
+| Area | Before | After |
+|---|---|---|
+| Route protection | `middleware.ts` (deprecated in Next 16) | `proxy.ts`, moved with `git mv` so its history is kept. The build warning is gone |
+| Spotify token in the browser | `/api/auth/session` returned `accessToken` and `scope`. No client code used them, but any script on the page could read the token | The session the browser can read holds only `user` and `error`. Server code reads the token from the encrypted cookie with `getSpotifyToken()` in the new `lib/auth.ts`, which also renews it near expiry |
+| Auth setup | `authOptions` lived in the route file and other files imported from `app/api/auth/[...nextauth]/route` | `lib/auth.ts` holds the setup; the route file is 6 lines |
+| Route error handling | 7 routes each had their own catch block; only 2 passed `retryAfter` on a 429 | One `spotifyErrorResponse()` helper. Every route now returns `retryAfter` and a `Retry-After` header on a 429 |
+| `items` / `apply-order` routes | Their own session checks, raw `fetch`, a duplicated `normalizePlaylistId`, and debug fields in error responses | Shared helpers (`getSpotifyAuth`, `spotifyFetch`, `normalizePlaylistId`); quota and rate-limit handling now matches the other routes |
+| Playlist rewrite (`apply-order`) | One 429 midway left the playlist **truncated** (holding only the chunks written so far), with a generic error | The server waits out a short Retry-After (up to 10 s, 2 retries). If it still fails after a partial write, it says so and returns `written`. The page then resends the full list (up to 3 tries), which rewrites the playlist from the start |
+| Loading a whole playlist (all tools and exports) | One page of 50 at a time: 40 sequential requests for 2,000 tracks | First page, then 4 at a time, put back in order. Same number of Spotify calls, about a quarter of the waiting. A failed page stops the rest; a short 429 is waited out |
+| Home: Now Playing | Polled every 5 s, even in a background tab and during 429s: about **720 calls an hour** per open tab | Every 10 s while playing (sooner if the track ends first), every 30 s when paused or idle, **none while the tab is hidden**, and waits out a 429's Retry-After. That's at most about 360 an hour while visible and playing |
+| Stats | Every time-range switch refetched both lists | Results are kept per time range for the visit; only Refresh fetches again |
+| Tidy-ups | Stale `Playlist.tracks` type; BOMs at the start of `playlists/page.tsx` and `(public)/page.tsx` | Removed |
+
+### Verification
+
+- `npm run lint`, `npx tsc --noEmit` and `npm run build` all pass, with no warnings.
+- Signed out: `/` and `/login` return 200; the four app pages return 307 to `/login` (through `proxy.ts`); the API routes return 401.
+- With a session cookie holding a fake, unexpired access token:
+  - `/api/auth/session` returned only `{"user":{"name","id"},"expires"}`, with no token or scopes.
+  - `now-playing`, `items` and `apply-order` all read the token on the server and sent it to Spotify, which rejected it (401 "Missing/invalid/expired access token").
+- Expired refresh token: the API returned 401 "Your Spotify sign-in has expired", and the saved cookie had the tokens removed, as in phase 3.
+
+Regression found by the owner, and fixed:
+
+- **Symptom:** after the upgrade to Next 16.5.3, the login page at `http://127.0.0.1:3000` never finished loading. The server log showed `GET /login` repeating, and `Blocked cross-origin request to Next.js dev resource /_next/hmr from "127.0.0.1"`.
+- **Cause:** Next 16.5's dev server only accepts its live-reload WebSocket (`/_next/hmr`) from `localhost`, `*.localhost`, hosts in `allowedDevOrigins`, or the `-H` hostname (see `node_modules/next/dist/server/lib/router-utils/block-cross-site-dev.js`). Spotify requires the app at `127.0.0.1`, so the connection was refused and the page kept reloading. 16.1.6 didn't block this.
+- **Fix:** `allowedDevOrigins: ["127.0.0.1"]` in `next.config.ts`. It only affects the dev server.
+- **Verified:**
+  - A WebSocket handshake to `/_next/hmr` with origin `127.0.0.1` went from refused to `101`; an unrelated origin is still refused.
+  - In headless Edge, `/login` navigated once in 12 s, showed "Continue with Spotify", and logged no console errors.
+
+### Status: paused (19 Dec 2026)
+
+Development is paused here. The phase 4 code is committed to `revive/local-2026` (not pushed). Lint, the type check and the build pass.
+
+The owner checked in the browser after the dev server fix: sign-in, Home, Stats, Settings and the playlist list all work. The server log since the last restart shows no `items` or `apply-order` calls, though, so **the playlist tools haven't yet run on the phase 4 code**. That's the code phase 4 changed most: server-side token, loading four pages at a time, rewrite retries.
+
+To resume:
+
+1. `npm run dev`, then open **http://127.0.0.1:3000** (not `localhost`).
+2. **Playlists:** run Sort or Shuffle on a throwaway playlist, ideally 200+ tracks, and check the new order in Spotify. Watch the server log for `GET …/items 200` and `POST …/apply-order 200`.
+3. **Home polling:** with music playing, keep Home visible for about 2 minutes, then hidden for about 1 minute. Expect a Now Playing call about every 10 s while visible and playing, and none while hidden. The dev log has no timestamps; to time it, pipe new lines through a timestamper, for example `tail -F <log> | while read l; do echo "$(date +%T) $l"; done`.
+4. **Decide on `AGENTS.md`** (untracked, regenerated by every `next dev`). Either commit it, or set `agentRules: false` and `experimental.agentUpgrade: false` in `next.config.ts` and delete it.
+5. If all is well, mark phase 4 complete here, and push the branch if wanted.
+
+Reminders:
+
+- **Spotify Developer Terms:** the updated terms apply to existing developers from 7 Jan 2027. Check the developer dashboard for anything to accept.
+- **Spotify sign-in:** the owner last signed in on 18 to 19 Dec 2026. Spotify refresh tokens last six months, so from about mid-June 2027 the app will ask to sign in again. That's expected; phase 3 handles it.

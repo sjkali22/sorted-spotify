@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { spotifyFetch, isSpotifyApiError } from "@/lib/spotify";
+import { spotifyErrorResponse, spotifyFetch } from "@/lib/spotify";
 
 type SpotifyImage = { url: string };
 
@@ -21,16 +21,6 @@ export async function GET() {
     if (!data) return NextResponse.json({ is_playing: false }, { status: 200 });
     return NextResponse.json(data, { status: 200 });
   } catch (e: unknown) {
-    if (isSpotifyApiError(e)) {
-      if (e.status === 429) {
-        const retryAfter = typeof e.retryAfter === "number" ? e.retryAfter : 30;
-        return NextResponse.json(
-          { error: e.message, retryAfter },
-          { status: 429, headers: { "retry-after": String(retryAfter) } }
-        );
-      }
-      return NextResponse.json({ error: e.message }, { status: e.status });
-    }
-    return NextResponse.json({ error: "Spotify now playing request failed" }, { status: 502 });
+    return spotifyErrorResponse(e, "Spotify now playing request failed");
   }
 }

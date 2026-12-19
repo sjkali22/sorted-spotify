@@ -1,43 +1,19 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/app/api/auth/[...nextauth]/route";
+import {
+  getSpotifyAuth,
+  isSpotifyApiError,
+  normalizePlaylistId,
+  spotifyErrorResponse,
+  spotifyFetch,
+} from "@/lib/spotify";
 
-type SessionWithSpotify = {
-  accessToken?: string;
-  scope?: string;
-  error?: string;
-};
+// Spotify accepts at most 100 URIs per playlist write.
+const CHUNK_SIZE = 100;
 
-type SpotifyErrorPayload = {
-  error?: {
-    message?: string;
-    status?: number;
-  };
-  snapshot_id?: string;
-};
-
-function normalizePlaylistId(input: string | undefined) {
-  if (!input) return null;
-
-  const urlMatch = input.match(/open\.spotify\.com\/playlist\/([0-9A-Za-z]+)/);
-  if (urlMatch?.[1]) return urlMatch[1];
-
-  const uriMatch = input.match(/^spotify:playlist:([0-9A-Za-z]+)$/);
-  if (uriMatch?.[1]) return uriMatch[1];
-
-  if (/^[0-9A-Za-z]+$/.test(input)) return input;
-
-  return null;
-}
-
-function getSessionData(session: unknown) {
-  const s = (session as SessionWithSpotify | null | undefined) ?? null;
-  return {
-    accessToken: s?.accessToken ?? null,
-    scope: s?.scope ?? "",
-    error: s?.error,
-  };
-}
+// On a 429, wait for Spotify's Retry-After and try the same chunk again, but only if the wait is
+// short. A long wait would hold the request open; the error is returned instead.
+const MAX_RATE_LIMIT_RETRIES = 2;
+const MAX_RETRY_WAIT_SECONDS = 10;
 
 function chunk<T>(items: T[], size: number) {
   const out: T[][] = [];
@@ -59,9 +35,7 @@ function hasModifyScope(scope: string) {
 }
 
 function buildForbiddenMessage(scope: string, spotifyMessage?: string) {
-  const hasScope = hasModifyScope(scope);
-
-  if (!hasScope) {
+  if (!hasModifyScope(scope)) {
     return "Spotify rejected the playlist update because the current session is missing playlist modify scope. Sign out and sign in again to grant playlist-modify-public and playlist-modify-private.";
   }
 
@@ -72,68 +46,12 @@ function buildForbiddenMessage(scope: string, spotifyMessage?: string) {
   return "Spotify rejected the playlist update. You can only modify playlists you own or can collaborate on.";
 }
 
-async function spotifyWrite(
-  url: string,
-  accessToken: string,
-  method: "POST" | "PUT",
-  uris: string[],
-  scope: string
-) {
-  const res = await fetch(url, {
-    method,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
-    body: JSON.stringify({ uris }),
-    cache: "no-store",
-  });
-
-  const data = (await res.json().catch(() => null)) as SpotifyErrorPayload | null;
-
-  if (!res.ok) {
-    const spotifyMessage = data?.error?.message;
-    const errorMessage =
-      res.status === 403
-        ? buildForbiddenMessage(scope, spotifyMessage)
-        : spotifyMessage ?? "Spotify playlist update failed";
-
-    throw NextResponse.json(
-      {
-        error: errorMessage,
-        spotify: data,
-      },
-      { status: res.status }
-    );
-  }
-
-  return data;
-}
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function POST(
   req: Request,
   ctx: { params: Promise<{ playlistID: string }> }
 ) {
-  const session = await getServerSession(authOptions);
-
-  if (!session) {
-    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-  }
-
-  const { accessToken, scope, error } = getSessionData(session);
-
-  if (error) {
-    return NextResponse.json(
-      { error: "Auth token refresh failed. Please sign out and sign in again." },
-      { status: 401 }
-    );
-  }
-
-  if (!accessToken) {
-    return NextResponse.json({ error: "Missing access token" }, { status: 401 });
-  }
-
   const { playlistID: rawPlaylistId } = await ctx.params;
   const playlistID = normalizePlaylistId(rawPlaylistId);
 
@@ -153,29 +71,67 @@ export async function POST(
     return NextResponse.json({ error: "No playlist item URIs were provided." }, { status: 400 });
   }
 
+  let scope = "";
+  let written = 0;
+
   try {
-    const chunks = chunk(uris, 100);
-    let lastSnapshotId: string | undefined;
-    const itemsUrl = `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistID)}/items`;
+    const auth = await getSpotifyAuth();
+    scope = auth.scope;
 
-    const first = await spotifyWrite(itemsUrl, accessToken, "PUT", chunks[0] ?? [], scope);
-    lastSnapshotId = first?.snapshot_id;
+    const path = `/v1/playlists/${encodeURIComponent(playlistID)}/items`;
 
-    for (let i = 1; i < chunks.length; i += 1) {
-      const appended = await spotifyWrite(itemsUrl, accessToken, "POST", chunks[i], scope);
-      lastSnapshotId = appended?.snapshot_id ?? lastSnapshotId;
+    async function write(method: "PUT" | "POST", chunkUris: string[]) {
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          return await spotifyFetch<{ snapshot_id?: string } | undefined>(path, {
+            method,
+            accessToken: auth.accessToken,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ uris: chunkUris }),
+          });
+        } catch (error: unknown) {
+          const wait = isSpotifyApiError(error) && error.status === 429 ? error.retryAfter ?? 1 : null;
+          if (wait === null || wait > MAX_RETRY_WAIT_SECONDS || attempt >= MAX_RATE_LIMIT_RETRIES) {
+            throw error;
+          }
+          await sleep(wait * 1000);
+        }
+      }
+    }
+
+    // PUT replaces the playlist's items with the first chunk; POST appends the rest in order.
+    let snapshotId: string | undefined;
+    for (const [index, chunkUris] of chunk(uris, CHUNK_SIZE).entries()) {
+      const result = await write(index === 0 ? "PUT" : "POST", chunkUris);
+      snapshotId = result?.snapshot_id ?? snapshotId;
+      written += chunkUris.length;
     }
 
     return NextResponse.json({
       ok: true,
-      snapshot_id: lastSnapshotId ?? null,
+      snapshot_id: snapshotId ?? null,
       total: uris.length,
     });
-  } catch (response) {
-    if (response instanceof Response) {
-      return response;
+  } catch (error: unknown) {
+    // Once the first write has gone through, the playlist only holds the items written so far.
+    // `written` tells the page it was a partial write; resending the full list rewrites the
+    // playlist from the start, which the page does before showing this message.
+    if (written > 0) {
+      const reason = isSpotifyApiError(error) ? error.message : "Spotify playlist update failed";
+      return NextResponse.json(
+        {
+          error: `${reason}. The playlist was only partly rewritten: it now holds the first ${written} of its ${uris.length} items, and the rest are missing from it.`,
+          written,
+          total: uris.length,
+        },
+        { status: isSpotifyApiError(error) ? error.status : 502 }
+      );
     }
 
-    return NextResponse.json({ error: "Spotify playlist update failed" }, { status: 502 });
+    if (isSpotifyApiError(error) && error.status === 403) {
+      return NextResponse.json({ error: buildForbiddenMessage(scope, error.message) }, { status: 403 });
+    }
+
+    return spotifyErrorResponse(error, "Spotify playlist update failed");
   }
 }

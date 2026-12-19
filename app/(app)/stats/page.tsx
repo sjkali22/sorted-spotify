@@ -30,6 +30,7 @@ type TopTrack = {
 type TopArtistsResponse = { items: TopArtist[] };
 type TopTracksResponse = { items: TopTrack[] };
 type ApiErrorResponse = { error?: string };
+type StatsResult = { artists: TopArtistsResponse; tracks: TopTracksResponse; updated: Date };
 
 type AlbumRow = {
   id: string;
@@ -68,35 +69,31 @@ export default function StatsPage() {
   const [timeRange, setTimeRange] = useState<TimeRange>("short_term");
   const [refreshKey, setRefreshKey] = useState(0);
 
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // Results are kept per time range, so switching back to a range already loaded doesn't call
+  // Spotify again. Top artists and tracks change slowly; Refresh fetches fresh data.
+  const [results, setResults] = useState<Record<string, StatsResult>>({});
+  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
 
-  const [artists, setArtists] = useState<TopArtistsResponse | null>(null);
-  const [tracks, setTracks] = useState<TopTracksResponse | null>(null);
+  const resultKey = `${timeRange}:${refreshKey}`;
+  const current = results[resultKey];
+  const hasResult = current !== undefined;
 
-  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
-
-  const artistsUrl = useMemo(
-    () => `/api/spotify/top?type=artists&time_range=${timeRange}&limit=20&_r=${refreshKey}`,
-    [timeRange, refreshKey]
-  );
-
-  const tracksUrl = useMemo(
-    () => `/api/spotify/top?type=tracks&time_range=${timeRange}&limit=50&_r=${refreshKey}`,
-    [timeRange, refreshKey]
-  );
+  const artists = current?.artists ?? null;
+  const tracks = current?.tracks ?? null;
+  const lastUpdated = current?.updated ?? null;
+  const error = failure?.key === resultKey ? failure.message : null;
+  const loading = !hasResult && !error;
 
   useEffect(() => {
+    if (hasResult) return;
+
     let cancelled = false;
 
     async function load() {
-      setLoading(true);
-      setError(null);
-
       try {
         const [artistsRes, tracksRes] = await Promise.all([
-          fetch(artistsUrl, { cache: "no-store" }),
-          fetch(tracksUrl, { cache: "no-store" }),
+          fetch(`/api/spotify/top?type=artists&time_range=${timeRange}&limit=20`, { cache: "no-store" }),
+          fetch(`/api/spotify/top?type=tracks&time_range=${timeRange}&limit=50`, { cache: "no-store" }),
         ]);
 
         const artistsData = (await artistsRes.json()) as TopArtistsResponse | ApiErrorResponse;
@@ -110,14 +107,19 @@ export default function StatsPage() {
         }
 
         if (!cancelled) {
-          setArtists(artistsData as TopArtistsResponse);
-          setTracks(tracksData as TopTracksResponse);
-          setLastUpdated(new Date());
+          setResults((prev) => ({
+            ...prev,
+            [resultKey]: {
+              artists: artistsData as TopArtistsResponse,
+              tracks: tracksData as TopTracksResponse,
+              updated: new Date(),
+            },
+          }));
         }
       } catch (error: unknown) {
-        if (!cancelled) setError(getErrorMessage(error, "Failed to load stats"));
-      } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setFailure({ key: resultKey, message: getErrorMessage(error, "Failed to load stats") });
+        }
       }
     }
 
@@ -125,7 +127,7 @@ export default function StatsPage() {
     return () => {
       cancelled = true;
     };
-  }, [artistsUrl, tracksUrl]);
+  }, [hasResult, resultKey, timeRange]);
 
   const albumRows: AlbumRow[] = useMemo(() => {
     if (!tracks?.items) return [];

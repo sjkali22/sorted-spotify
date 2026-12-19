@@ -1,4 +1,4 @@
-﻿// app/(app)/playlists/page.tsx
+// app/(app)/playlists/page.tsx
 "use client";
 
 import Image from "next/image";
@@ -14,7 +14,6 @@ type Playlist = {
   public?: boolean;
   collaborative?: boolean;
   description?: string;
-  tracks?: { total?: number };
 };
 
 type SortMode = "default" | "name_asc" | "name_desc";
@@ -84,6 +83,8 @@ type Task = {
 type ApiErrorResponse = {
   error?: string;
   retryAfter?: number;
+  // Set by apply-order when it failed after rewriting only part of the playlist
+  written?: number;
 };
 
 type ApplyOrderResponse = {
@@ -95,6 +96,11 @@ type ApplyOrderResponse = {
 
 const DISPLAY_PAGE_SIZE = 25;
 const FETCH_LIMIT = 50;
+
+// Playlist item pages: Spotify returns at most 50 items per call.
+const ITEMS_PAGE_SIZE = 50;
+// Pages fetched at once when loading a whole playlist. Kept small to stay clear of rate limits.
+const ITEMS_CONCURRENCY = 4;
 
 function pickImage(images?: SpotifyImage[]) {
   return images?.[0]?.url ?? "";
@@ -405,15 +411,20 @@ export default function PlaylistsPage() {
   }
 
   useEffect(() => {
+    // Fetching on mount is intended. loadInitial sets its loading flags before the first await,
+    // which costs one extra render.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadInitial();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    if (!selectedId) return;
+  // Open the drawer from the click itself. When this ran in an effect on selectedId, clicking
+  // the same playlist again after closing the drawer did nothing.
+  function openPlaylist(id: string) {
+    setSelectedId(id);
     setDrawerOpen(true);
     setDiag(null);
-  }, [selectedId]);
+  }
 
   useEffect(() => {
     if (retryAfter <= 0) return;
@@ -473,6 +484,8 @@ export default function PlaylistsPage() {
   useEffect(() => {
     if (isSearching) return;
     const needed = currentPage * DISPLAY_PAGE_SIZE;
+    // Loading more playlists when the page changes is intended (same as loadInitial above).
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     ensureLoadedUpTo(needed);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentPage, isSearching, total]);
@@ -545,49 +558,80 @@ export default function PlaylistsPage() {
     }
   }
 
-  async function fetchAllPlaylistItems(playlistId: string, taskId?: string) {
-    const all: PlaylistItem[] = [];
-    const limit = 50;
-    let offset = 0;
-    let totalItems = 0;
-
-    while (true) {
-      const r = await fetch(`/api/spotify/playlists/${playlistId}/items?limit=${limit}&offset=${offset}`, {
-        cache: "no-store",
-      });
+  // Fetches one page of a playlist's items. A 429 with a short Retry-After is waited out and retried.
+  async function fetchPlaylistItemsPage(playlistId: string, offset: number) {
+    for (let attempt = 1; ; attempt += 1) {
+      const r = await fetch(
+        `/api/spotify/playlists/${playlistId}/items?limit=${ITEMS_PAGE_SIZE}&offset=${offset}`,
+        { cache: "no-store" }
+      );
 
       const body = (await r.json().catch(() => null)) as PlaylistItemsResponse | ApiErrorResponse | null;
 
-      if (!r.ok) {
-        const msg = body?.error ? String(body.error) : `Request failed (${r.status})`;
-        throw new Error(msg);
+      if (r.ok) {
+        const page = body as PlaylistItemsResponse;
+        const items = page.items ?? [];
+
+        if (items.length > 0 && items.every((it) => !it.track?.uri)) {
+          console.warn("Spotify responded with playlist items but none have a uri", {
+            playlistId,
+            offset,
+            sample: items.slice(0, 3),
+          });
+        }
+
+        return page;
       }
 
-      const page = body as PlaylistItemsResponse | null;
-      const items = page?.items ?? [];
-      totalItems = Number(page?.total ?? totalItems);
-
-      if (items.length > 0 && items.every((it) => !it.track?.uri)) {
-        console.warn("Spotify responded with playlist items but none have a uri", {
-          playlistId,
-          offset,
-          limit,
-          sample: items.slice(0, 3),
-          body,
-        });
+      const retryAfter = Number((body as ApiErrorResponse | null)?.retryAfter ?? 0);
+      if (r.status === 429 && retryAfter > 0 && retryAfter <= 10 && attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, retryAfter * 1000));
+        continue;
       }
 
-      all.push(...items);
+      throw new Error(body?.error ? String(body.error) : `Request failed (${r.status})`);
+    }
+  }
 
-      if (taskId) updateTask(taskId, { progress: { current: all.length, total: totalItems || all.length } });
+  // The first page gives the total; the rest are fetched ITEMS_CONCURRENCY at a time and put
+  // back in order. That's the same number of Spotify calls as one page at a time, just faster.
+  async function fetchAllPlaylistItems(playlistId: string, taskId?: string) {
+    const first = await fetchPlaylistItemsPage(playlistId, 0);
+    const pages: PlaylistItem[][] = [first.items ?? []];
+    const totalItems = Number(first.total ?? 0);
+    let loaded = pages[0].length;
 
-      if (!page?.next || items.length === 0) break;
+    const report = () => {
+      if (taskId) updateTask(taskId, { progress: { current: loaded, total: totalItems || loaded } });
+    };
+    report();
 
-      offset += items.length;
-      if (items.length < 50) break;
+    const offsets: number[] = [];
+    if (first.next) {
+      for (let offset = ITEMS_PAGE_SIZE; offset < totalItems; offset += ITEMS_PAGE_SIZE) offsets.push(offset);
     }
 
-    return all;
+    let nextIndex = 0;
+    let failed = false;
+    async function worker() {
+      // Once a page fails the whole load fails, so the other workers stop too.
+      while (!failed && nextIndex < offsets.length) {
+        const index = nextIndex++;
+        try {
+          const page = await fetchPlaylistItemsPage(playlistId, offsets[index]);
+          pages[index + 1] = page.items ?? [];
+        } catch (error: unknown) {
+          failed = true;
+          throw error;
+        }
+        loaded += pages[index + 1].length;
+        report();
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(ITEMS_CONCURRENCY, offsets.length) }, worker));
+
+    return pages.flat();
   }
 
   function computeDiag(items: PlaylistItem[]) {
@@ -659,20 +703,32 @@ export default function PlaylistsPage() {
   }
 
   async function applyOrder(playlistId: string, uris: string[]) {
-    const r = await fetch(`/api/spotify/playlists/${playlistId}/apply-order`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ uris }),
-    });
+    // A rewrite that fails partway leaves the playlist holding only part of the new order.
+    // Re-reading the playlist would lose the rest, but this function still has the full list,
+    // and resending it rewrites the playlist from the start. So retry a partial failure before
+    // giving up.
+    const maxAttempts = 3;
 
-    const body = (await r.json().catch(() => null)) as ApplyOrderResponse | ApiErrorResponse | null;
+    for (let attempt = 1; ; attempt += 1) {
+      const r = await fetch(`/api/spotify/playlists/${playlistId}/apply-order`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uris }),
+      });
 
-    if (!r.ok) {
-      const msg = body?.error ? String(body.error) : `Request failed (${r.status})`;
-      throw new Error(msg);
+      const body = (await r.json().catch(() => null)) as ApplyOrderResponse | ApiErrorResponse | null;
+
+      if (r.ok) return body as ApplyOrderResponse;
+
+      const partial = typeof (body as ApiErrorResponse | null)?.written === "number";
+      if (!partial || attempt >= maxAttempts) {
+        const msg = body?.error ? String(body.error) : `Request failed (${r.status})`;
+        throw new Error(msg);
+      }
+
+      const retryAfter = Number((body as ApiErrorResponse | null)?.retryAfter ?? 0);
+      await new Promise((resolve) => setTimeout(resolve, Math.max(retryAfter, attempt * 3) * 1000));
     }
-
-    return body as ApplyOrderResponse;
   }
 
   async function toolSortApply() {
@@ -925,7 +981,7 @@ export default function PlaylistsPage() {
                 return (
                   <button
                     key={p.id}
-                    onClick={() => setSelectedId(p.id)}
+                    onClick={() => openPlaylist(p.id)}
                     className={[
                       "group relative overflow-hidden rounded-xl border-2 text-left transition-all",
                       active

@@ -1,8 +1,8 @@
-﻿// app/(public)/page.tsx
+// app/(public)/page.tsx
 import Link from "next/link";
 import { getServerSession } from "next-auth";
 import { redirect } from "next/navigation";
-import { authOptions } from "../api/auth/[...nextauth]/route";
+import { authOptions } from "@/lib/auth";
 
 function CheckIcon() {
   return (

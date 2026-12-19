@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { isSpotifyApiError, spotifyFetch } from "@/lib/spotify";
+import { spotifyErrorResponse, spotifyFetch } from "@/lib/spotify";
 
 type SpotifyImage = { url: string };
 
@@ -25,11 +25,6 @@ export async function GET(req: Request) {
     const data = await spotifyFetch<RecentlyPlayedResponse>(`/v1/me/player/recently-played?limit=${limit}`);
     return NextResponse.json(data);
   } catch (error: unknown) {
-    if (isSpotifyApiError(error)) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-
-    const message = error instanceof Error && error.message ? error.message : "Internal error";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return spotifyErrorResponse(error, "Spotify recently played request failed");
   }
 }

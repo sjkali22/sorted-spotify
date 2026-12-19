@@ -106,9 +106,10 @@ app/api/auth/[...nextauth]/  NextAuth Spotify authentication route
 app/api/spotify/             Internal API routes that wrap Spotify Web API calls
 app/components/              Shared app UI components
 app/types/                   NextAuth session type extensions
-lib/                         Shared Spotify API helper functions
+lib/auth.ts                  NextAuth configuration, Spotify token refresh, server-side token access
+lib/spotify.ts               Shared Spotify API helper functions
 public/                      Static assets
-middleware.ts                Route protection for authenticated app pages
+proxy.ts                     Route protection for authenticated app pages (Next 16's name for middleware)
 next.config.ts               Next.js configuration, including Spotify image hosts
 .env.example                 Placeholder environment variable template
 ```

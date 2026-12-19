@@ -1,5 +1,5 @@
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/app/api/auth/[...nextauth]/route";
+import { NextResponse } from "next/server";
+import { getSpotifyToken } from "@/lib/auth";
 
 type ErrorBody = {
   error?: {
@@ -78,28 +78,41 @@ function getThrownMessage(error: unknown) {
   return error instanceof Error && error.message ? error.message : "";
 }
 
-export async function getSpotifyAccessToken(): Promise<string> {
-  const session = await getServerSession(authOptions);
-  if (session?.error === "RefreshTokenExpired") {
+export type SpotifyAuth = {
+  accessToken: string;
+  // Scopes the user granted, space-separated
+  scope: string;
+};
+
+// The signed-in user's Spotify access token and scopes. Throws a SpotifyApiError (401) when
+// nobody is signed in or the sign-in has expired.
+export async function getSpotifyAuth(): Promise<SpotifyAuth> {
+  const token = await getSpotifyToken();
+  if (token?.error === "RefreshTokenExpired") {
     throw makeError(401, "Your Spotify sign-in has expired. Please sign in again.");
   }
 
-  const accessToken = session?.accessToken;
-  if (!accessToken) throw makeError(401, "Not authenticated");
-  return accessToken;
+  if (!token?.accessToken) throw makeError(401, "Not authenticated");
+  return { accessToken: token.accessToken, scope: token.scope ?? "" };
 }
 
-export async function spotifyFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const accessToken = await getSpotifyAccessToken();
+// Calls the Spotify Web API. Pass `accessToken` when making several calls in one request, so the
+// token is read (and, near expiry, renewed) once instead of per call.
+export async function spotifyFetch<T>(
+  path: string,
+  init?: RequestInit & { accessToken?: string }
+): Promise<T> {
+  const { accessToken: givenToken, ...requestInit } = init ?? {};
+  const accessToken = givenToken ?? (await getSpotifyAuth()).accessToken;
 
   let res: Response;
   try {
     res = await fetch(`https://api.spotify.com${path}`, {
-      ...init,
+      ...requestInit,
       headers: {
         Authorization: `Bearer ${accessToken}`,
         Accept: "application/json",
-        ...(init?.headers ?? {}),
+        ...(requestInit.headers ?? {}),
       },
       cache: "no-store",
     });
@@ -129,4 +142,41 @@ export async function spotifyFetch<T>(path: string, init?: RequestInit): Promise
   }
 
   return data as T;
+}
+
+// Turns an error thrown in a route into its JSON response. A 429 carries `retryAfter` (seconds)
+// in the body and a Retry-After header, which the pages use to wait before retrying.
+export function spotifyErrorResponse(error: unknown, fallbackMessage: string) {
+  if (isSpotifyApiError(error)) {
+    if (error.status === 429) {
+      const retryAfter = error.retryAfter ?? 30;
+      return NextResponse.json(
+        { error: error.message, retryAfter },
+        { status: 429, headers: { "retry-after": String(retryAfter) } }
+      );
+    }
+
+    return NextResponse.json({ error: error.message }, { status: error.status });
+  }
+
+  const message = getThrownMessage(error);
+  return NextResponse.json(
+    { error: message ? `${fallbackMessage}: ${message}` : fallbackMessage },
+    { status: 500 }
+  );
+}
+
+// Accepts a playlist id, a spotify:playlist: URI or an open.spotify.com link, and returns the id.
+export function normalizePlaylistId(input: string | undefined) {
+  if (!input) return null;
+
+  const urlMatch = input.match(/open\.spotify\.com\/playlist\/([0-9A-Za-z]+)/);
+  if (urlMatch?.[1]) return urlMatch[1];
+
+  const uriMatch = input.match(/^spotify:playlist:([0-9A-Za-z]+)$/);
+  if (uriMatch?.[1]) return uriMatch[1];
+
+  if (/^[0-9A-Za-z]+$/.test(input)) return input;
+
+  return null;
 }
