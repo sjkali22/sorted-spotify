@@ -1,13 +1,11 @@
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/app/api/auth/[...nextauth]/route";
 
-type SessionWithAccessToken = {
-  accessToken?: string;
-};
-
 type ErrorBody = {
   error?: {
     message?: string;
+    // "QUOTA_EXCEEDED" on a 429 when the developer account's API quota is used up (July 2026)
+    reason?: string;
   };
   message?: string;
 };
@@ -81,7 +79,11 @@ function getThrownMessage(error: unknown) {
 }
 
 export async function getSpotifyAccessToken(): Promise<string> {
-  const session = (await getServerSession(authOptions)) as SessionWithAccessToken | null;
+  const session = await getServerSession(authOptions);
+  if (session?.error === "RefreshTokenExpired") {
+    throw makeError(401, "Your Spotify sign-in has expired. Please sign in again.");
+  }
+
   const accessToken = session?.accessToken;
   if (!accessToken) throw makeError(401, "Not authenticated");
   return accessToken;
@@ -108,7 +110,12 @@ export async function spotifyFetch<T>(path: string, init?: RequestInit): Promise
 
   if (res.status === 429) {
     const retryAfter = parseRetryAfterSeconds(res) ?? 30;
-    throw makeError(429, "Spotify rate limit reached", retryAfter);
+    const body = (await safeJson(res)) as ErrorBody;
+    const message =
+      body.error?.reason === "QUOTA_EXCEEDED"
+        ? "This app has used up its Spotify API quota for now"
+        : "Spotify rate limit reached";
+    throw makeError(429, message, retryAfter);
   }
 
   if (res.status === 204) {

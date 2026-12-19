@@ -15,6 +15,7 @@ function LoginPageContent() {
   }, [status, router]);
 
   const callbackUrl = searchParams.get("callbackUrl") || "/home";
+  const expired = searchParams.get("expired") === "1";
 
   if (status === "loading") return null;
 
@@ -23,6 +24,12 @@ function LoginPageContent() {
       <div className="rounded-2xl border border-border bg-surface p-6">
         <h1 className="text-2xl font-semibold text-text-primary">Login</h1>
         <p className="mt-2 text-sm text-text-secondary">Sign in with Spotify to continue.</p>
+
+        {expired ? (
+          <p className="mt-4 rounded-xl border border-border bg-primary/60 px-4 py-3 text-sm text-text-secondary">
+            Your Spotify sign-in has expired. Spotify asks you to sign in again every six months.
+          </p>
+        ) : null}
 
         <button
           className="mt-6 w-full rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-accent-hover active:bg-accent-pressed focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[rgba(59,130,246,0.45)]"

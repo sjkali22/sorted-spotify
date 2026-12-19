@@ -1,16 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import type { Session } from "next-auth";
 import { signOut, useSession } from "next-auth/react";
-
-type SettingsSession = Session & {
-  spotifyUserId?: string;
-  user?: Session["user"] & {
-    id?: string;
-    spotifyId?: string;
-  };
-};
 
 function initialsOf(name: string | null | undefined) {
   if (!name) return "S";
@@ -22,16 +13,10 @@ function initialsOf(name: string | null | undefined) {
 
 export default function SettingsPage() {
   const { data: session, status } = useSession();
-  const typedSession = session as SettingsSession | null;
 
-  const spotifyUserId =
-    typedSession?.spotifyUserId ??
-    typedSession?.user?.id ??
-    typedSession?.user?.spotifyId ??
-    "-";
-
-  const displayName = session?.user?.name ?? "â€”";
-  const email = session?.user?.email ?? "â€”";
+  // Spotify stopped returning the account email from GET /me in February 2026, so it isn't shown.
+  const spotifyUserId = session?.user?.id ?? "—";
+  const displayName = session?.user?.name ?? "—";
   const profileImage = session?.user?.image ?? null;
 
   const sessionLabel =
@@ -67,7 +52,6 @@ export default function SettingsPage() {
 
             <div className="min-w-0">
               <div className="truncate text-xl font-semibold text-text-primary">{displayName}</div>
-              <div className="truncate text-sm text-text-secondary">{email}</div>
               <div className="mt-2 inline-flex rounded-full border border-border bg-primary/60 px-3 py-1 text-xs font-medium text-text-secondary">
                 Spotify session:{" "}
                 <span
@@ -103,10 +87,6 @@ export default function SettingsPage() {
               <div className="flex justify-between gap-4">
                 <span className="text-text-muted">Spotify user id</span>
                 <span className="break-all text-right text-text-primary">{spotifyUserId}</span>
-              </div>
-              <div className="flex justify-between gap-4">
-                <span className="text-text-muted">Email</span>
-                <span className="text-right text-text-primary">{email}</span>
               </div>
             </div>
           </div>

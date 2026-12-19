@@ -1,13 +1,11 @@
 import NextAuth, { type NextAuthOptions } from "next-auth";
+import type { JWT } from "next-auth/jwt";
 import SpotifyProvider from "next-auth/providers/spotify";
 
-type SpotifyJWT = {
-  accessToken?: string;
-  refreshToken?: string;
-  accessTokenExpires?: number;
-  scope?: string;
-  error?: "RefreshAccessTokenError";
-} & Record<string, unknown>;
+// Renew the access token this long before it expires. The browser re-checks the session every
+// 5 minutes (see app/providers.tsx), and only that check can save a renewed token to the
+// session cookie, so renewing early means server routes never see an expired token.
+const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
 const spotifyScope = [
   "user-read-email",
@@ -22,12 +20,24 @@ const spotifyScope = [
   "playlist-modify-private",
 ].join(" ");
 
-async function refreshSpotifyAccessToken(token: SpotifyJWT): Promise<SpotifyJWT> {
-  try {
-    if (!token.refreshToken) {
-      return { ...token, error: "RefreshAccessTokenError" };
-    }
+// Drop the Spotify tokens so nothing tries them again. The browser sees the error and signs the
+// user out, sending them to sign in again (see app/providers.tsx).
+function requireNewSignIn(token: JWT): JWT {
+  return {
+    ...token,
+    accessToken: undefined,
+    refreshToken: undefined,
+    accessTokenExpires: undefined,
+    error: "RefreshTokenExpired",
+  };
+}
 
+async function refreshSpotifyAccessToken(token: JWT): Promise<JWT> {
+  if (!token.refreshToken) {
+    return requireNewSignIn(token);
+  }
+
+  try {
     const clientId = process.env.SPOTIFY_CLIENT_ID ?? "";
     const clientSecret = process.env.SPOTIFY_CLIENT_SECRET ?? "";
 
@@ -56,8 +66,16 @@ async function refreshSpotifyAccessToken(token: SpotifyJWT): Promise<SpotifyJWT>
           refresh_token?: string;
           expires_in?: number;
           scope?: string;
+          error?: string;
         }
       | null;
+
+    // Since 20 July 2026 a Spotify refresh token expires six months after sign-in, and using it
+    // doesn't extend that. An expired or revoked token gets 400 invalid_grant, and Spotify asks
+    // apps not to retry it.
+    if (response.status === 400 && refreshed?.error === "invalid_grant") {
+      return requireNewSignIn(token);
+    }
 
     if (!response.ok || !refreshed?.access_token) {
       return { ...token, error: "RefreshAccessTokenError" };
@@ -99,8 +117,6 @@ export const authOptions: NextAuthOptions = {
   ],
   callbacks: {
     async jwt({ token, account }) {
-      const currentToken = token as SpotifyJWT;
-
       if (account) {
         const accessToken =
           typeof account.access_token === "string" ? account.access_token : undefined;
@@ -112,7 +128,7 @@ export const authOptions: NextAuthOptions = {
           typeof account.expires_at === "number" ? account.expires_at : undefined;
 
         const scope =
-          typeof account.scope === "string" ? account.scope : currentToken.scope;
+          typeof account.scope === "string" ? account.scope : token.scope;
 
         return {
           ...token,
@@ -126,37 +142,30 @@ export const authOptions: NextAuthOptions = {
         };
       }
 
-      if (
-        typeof currentToken.accessToken === "string" &&
-        typeof currentToken.accessTokenExpires === "number" &&
-        Date.now() < currentToken.accessTokenExpires
-      ) {
-        return currentToken;
+      if (token.error === "RefreshTokenExpired") {
+        return token;
       }
 
-      return refreshSpotifyAccessToken(currentToken);
+      if (
+        typeof token.accessToken === "string" &&
+        typeof token.accessTokenExpires === "number" &&
+        Date.now() < token.accessTokenExpires - REFRESH_MARGIN_MS
+      ) {
+        return token;
+      }
+
+      return refreshSpotifyAccessToken(token);
     },
 
     async session({ session, token }) {
-      const spotifyToken = token as SpotifyJWT;
+      session.accessToken = token.accessToken;
+      session.scope = token.scope;
+      session.error = token.error;
 
-      (session as typeof session & {
-        accessToken?: string;
-        scope?: string;
-        error?: "RefreshAccessTokenError";
-      }).accessToken = spotifyToken.accessToken;
-
-      (session as typeof session & {
-        accessToken?: string;
-        scope?: string;
-        error?: "RefreshAccessTokenError";
-      }).scope = spotifyToken.scope;
-
-      (session as typeof session & {
-        accessToken?: string;
-        scope?: string;
-        error?: "RefreshAccessTokenError";
-      }).error = spotifyToken.error;
+      // NextAuth stores the Spotify user id as the token subject.
+      if (session.user && token.sub) {
+        session.user.id = token.sub;
+      }
 
       return session;
     },

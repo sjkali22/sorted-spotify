@@ -51,11 +51,9 @@ The goal was to combine authentication, third-party API integration, user-facing
 
 Spotify authentication is handled with NextAuth's Spotify provider. The app requests scopes for profile access, current/recent playback data, top listening data, playlist reading, and playlist modification.
 
-The server-side API routes call the Spotify Web API using the authenticated user's access token. The app includes token refresh handling for expired access tokens and passes refresh failures back to the session so the UI/API can require the user to sign in again.
+The server-side API routes call the Spotify Web API using the authenticated user's access token. The app renews the access token shortly before it expires. Since 20 July 2026, Spotify refresh tokens expire six months after sign-in. When Spotify rejects one with `invalid_grant` (expired, or access revoked), the app discards the stored Spotify tokens, signs the user out and asks them to sign in again.
 
 Playlist modification uses Spotify's playlist item endpoints. The app rewrites supported playlist item URIs in chunks and checks for common failure cases such as missing playlist modification scope, non-owned playlists, collaborative restrictions, local items, and unavailable tracks.
-
-From 20 July 2026, Spotify refresh tokens expire after six months. If this project is redeployed, the authentication flow should handle `invalid_grant` refresh-token errors by clearing stored Spotify tokens and sending the user through Spotify sign-in again.
 
 ## Environment Variables
 
@@ -64,15 +62,17 @@ Create a local `.env.local` file using placeholder values from `.env.example`. D
 ```env
 SPOTIFY_CLIENT_ID=your_spotify_client_id_here
 SPOTIFY_CLIENT_SECRET=your_spotify_client_secret_here
-NEXTAUTH_URL=http://localhost:3000
+NEXTAUTH_URL=http://127.0.0.1:3000
 NEXTAUTH_SECRET=your_nextauth_secret_here
 ```
 
-A Spotify Developer app is required. For local development, configure the Spotify redirect URI to match the NextAuth callback route:
+A Spotify Developer app is required. For local development, configure the Spotify redirect URI to match the NextAuth callback route. Spotify doesn't accept `localhost` in redirect URIs, so use the loopback address:
 
 ```txt
-http://localhost:3000/api/auth/callback/spotify
+http://127.0.0.1:3000/api/auth/callback/spotify
 ```
+
+Spotify's Personal tier (called Development Mode before December 2026) requires the app owner to have Spotify Premium, and an app on it can serve at most five users.
 
 ## Running Locally
 
@@ -83,10 +83,10 @@ npm install
 npm run dev
 ```
 
-Open the app at:
+Open the app at the address below. Use `127.0.0.1`, not `localhost`, so the address matches `NEXTAUTH_URL`; otherwise Spotify sign-in fails.
 
 ```txt
-http://localhost:3000
+http://127.0.0.1:3000
 ```
 
 For a production build:
@@ -136,5 +136,3 @@ next.config.ts               Next.js configuration, including Spotify image host
 ## Project Archive Note
 
 This project is no longer deployed on Vercel. The source code is retained in this repository for reference and future redeployment if needed.
-
-Spotify refresh tokens expire after six months from 20 July 2026. If this project is redeployed, the authentication flow should handle `invalid_grant` refresh-token errors by clearing stored Spotify tokens and sending the user through Spotify sign-in again.

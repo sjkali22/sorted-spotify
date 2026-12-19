@@ -288,7 +288,7 @@ export default function HomePage() {
                       <div className="min-w-0">
                         <div className="truncate text-sm font-semibold text-text-primary">{row.track.name}</div>
                         <div className="truncate text-xs text-text-muted md:hidden">
-                          {artists} â€¢ {album}
+                          {artists} • {album}
                         </div>
                       </div>
                     </div>
